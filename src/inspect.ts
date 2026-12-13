@@ -139,20 +139,61 @@ export function formatSummary(summary: TraceSummary): string {
   return `${lines.join("\n")}\n`;
 }
 
+export interface InspectOptions {
+  asJson?: boolean;
+  filterTerm?: string;
+  errorsOnly?: boolean;
+}
+
+export interface InspectGateOptions {
+  failOnError?: boolean;
+  maxP95Ms?: number;
+}
+
+export interface InspectGateResult {
+  passed: boolean;
+  failures: string[];
+}
+
+export function evaluateInspectGates(
+  summary: TraceSummary,
+  options: InspectGateOptions,
+): InspectGateResult {
+  const failures: string[] = [];
+  if (options.failOnError && summary.errors > 0) {
+    failures.push(`CI gate failed: trace contains ${summary.errors} JSON-RPC error(s).`);
+  }
+  if (options.maxP95Ms !== undefined && summary.p95LatencyMs > options.maxP95Ms) {
+    failures.push(
+      `CI gate failed: p95 latency ${summary.p95LatencyMs.toFixed(1)}ms exceeds --max-p95 threshold ${options.maxP95Ms}ms.`,
+    );
+  }
+  return { passed: failures.length === 0, failures };
+}
+
+export async function inspectTrace(
+  filePath: string,
+  options: InspectOptions = {},
+): Promise<{ output: string; summary: TraceSummary }> {
+  const { asJson = false, filterTerm, errorsOnly = false } = options;
+  const content = await readFile(filePath, "utf8");
+  const parsedRecords = parseTraceLines(content);
+  let records = errorsOnly ? filterErrorRecords(parsedRecords) : parsedRecords;
+  if (filterTerm) records = filterTraceRecords(records, filterTerm);
+  const summary = summarizeTrace(records);
+  if (asJson) return { output: `${JSON.stringify(summary, null, 2)}\n`, summary };
+  if (errorsOnly && summary.errors === 0) {
+    return { output: "MCP Trace Summary\n  No errors found in trace.\n", summary };
+  }
+  return { output: formatSummary(summary), summary };
+}
+
 export async function inspectTraceFile(
   filePath: string,
   asJson = false,
   filterTerm?: string,
   errorsOnly = false,
 ): Promise<string> {
-  const content = await readFile(filePath, "utf8");
-  const parsedRecords = parseTraceLines(content);
-  let records = errorsOnly ? filterErrorRecords(parsedRecords) : parsedRecords;
-  if (filterTerm) records = filterTraceRecords(records, filterTerm);
-  const summary = summarizeTrace(records);
-  if (asJson) return `${JSON.stringify(summary, null, 2)}\n`;
-  if (errorsOnly && summary.errors === 0) {
-    return "MCP Trace Summary\n  No errors found in trace.\n";
-  }
-  return formatSummary(summary);
+  const { output } = await inspectTrace(filePath, { asJson, filterTerm, errorsOnly });
+  return output;
 }

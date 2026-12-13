@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
+import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
 import { replayTraceFile } from "../src/replay.js";
@@ -730,4 +730,64 @@ test("filterTraceRecords ignores non-string method and tool names", () => {
   ].map((record) => JSON.stringify(record)).join("\n"));
   assert.deepEqual(filterTraceRecords(records, "search_docs"), [records[0]]);
   assert.deepEqual(filterTraceRecords(records, "tools/call"), [records[1]]);
+});
+
+test("evaluateInspectGates checks failOnError and maxP95Ms thresholds", () => {
+  const cleanSummary = summarizeTrace(parseTraceLines([
+    JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "ping", durationMs: 40, payload: {} }),
+  ].join("\n")));
+  assert.equal(evaluateInspectGates(cleanSummary, { failOnError: true, maxP95Ms: 50 }).passed, true);
+  assert.equal(evaluateInspectGates(cleanSummary, { maxP95Ms: 40 }).passed, true);
+  const slowGate = evaluateInspectGates(cleanSummary, { maxP95Ms: 25 });
+  assert.equal(slowGate.passed, false);
+  assert.match(slowGate.failures[0]!, /p95 latency 40\.0ms exceeds --max-p95 threshold 25ms/);
+
+  const errorSummary = summarizeTrace(parseTraceLines([
+    JSON.stringify({ direction: "server->client", kind: "error", method: "tools/call", toolName: "fail", durationMs: 120, payload: {} }),
+  ].join("\n")));
+  const bothGate = evaluateInspectGates(errorSummary, { failOnError: true, maxP95Ms: 100 });
+  assert.equal(bothGate.passed, false);
+  assert.equal(bothGate.failures.length, 2);
+});
+
+test("inspect --fail-on-error and --max-p95 enforce CI gates and validate inputs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-gates-"));
+  try {
+    const file = join(dir, "trace.jsonl");
+    const lines = [
+      { direction: "client->server", kind: "request", id: 1, method: "tools/call", toolName: "fast", payload: { jsonrpc: "2.0", id: 1 } },
+      { direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "fast", durationMs: 15, payload: { jsonrpc: "2.0", id: 1, result: "ok" } },
+      { direction: "client->server", kind: "request", id: 2, method: "tools/call", toolName: "broken", payload: { jsonrpc: "2.0", id: 2 } },
+      { direction: "server->client", kind: "error", id: 2, method: "tools/call", toolName: "broken", durationMs: 85, errorCode: -32000, errorMessage: "boom", payload: { jsonrpc: "2.0", id: 2, error: { code: -32000, message: "boom" } } },
+    ].map((r) => JSON.stringify(r));
+    await writeFile(file, lines.join("\n"));
+
+    // Fails when error is present
+    const errFail = await runCli(["inspect", file, "--fail-on-error", "--json"]);
+    assert.equal(errFail.code, 1);
+    assert.equal(JSON.parse(errFail.stdout).errors, 1);
+    assert.match(errFail.stderr, /CI gate failed: trace contains 1 JSON-RPC error/);
+
+    // Passes when filtered to the clean tool
+    const filteredPass = await runCli(["inspect", file, "--filter", "fast", "--fail-on-error", "--max-p95", "20"]);
+    assert.equal(filteredPass.code, 0, filteredPass.stderr);
+
+    // Fails when p95 exceeds threshold
+    const p95Fail = await runCli(["inspect", file, "--max-p95", "50"]);
+    assert.equal(p95Fail.code, 1);
+    assert.match(p95Fail.stderr, /exceeds --max-p95 threshold 50ms/);
+
+    // Works with --errors-only
+    const errorsOnlyFail = await runCli(["inspect", file, "--errors-only", "--fail-on-error"]);
+    assert.equal(errorsOnlyFail.code, 1);
+
+    // Rejects invalid --max-p95 values
+    for (const bad of [[], ["0"], ["-5"], ["abc"], ["Infinity"]]) {
+      const res = await runCli(["inspect", file, "--max-p95", ...bad]);
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /--max-p95 must be a positive finite number/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

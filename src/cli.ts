@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { inspectTraceFile } from "./inspect.js";
+import { evaluateInspectGates, inspectTrace } from "./inspect.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
 
@@ -12,7 +12,7 @@ const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & rep
 
 Usage:
   mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
-  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json]
+  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--fail-on-error] [--max-p95 <ms>]
   mcp-trace replay <trace.jsonl> [--timeout <ms>] -- <server-cmd> [args...]
   mcp-trace --help
 
@@ -21,6 +21,8 @@ Usage:
   --redact-keys <k1,k2> extends sensitive key redaction (implies --redact).
   --filter matches inspect records by method or tool name, case-insensitively.
   --errors-only filters inspect output to error responses and their matching requests.
+  --fail-on-error exits with status 1 if any JSON-RPC error is present in inspected records.
+  --max-p95 <ms> exits with status 1 if overall p95 latency exceeds <ms>.
 
 Examples:
   mcp-trace --out session.jsonl -- python -m my_mcp_server
@@ -49,13 +51,33 @@ async function main(): Promise<void> {
     const flags = argv.slice(2);
     const asJson = flags.includes("--json");
     const errorsOnly = flags.includes("--errors-only");
+    const failOnError = flags.includes("--fail-on-error");
     const filterTerm = filterAt === -1 ? undefined : argv[filterAt + 1];
     if (filterAt !== -1 && (!filterTerm?.trim() || filterTerm.startsWith("--"))) {
-      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json]\n");
+      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--fail-on-error] [--max-p95 <ms>]\n");
       process.exit(1);
     }
-    const output = await inspectTraceFile(file, asJson, filterTerm, errorsOnly);
+    let maxP95Ms: number | undefined;
+    const maxP95At = flags.indexOf("--max-p95");
+    if (maxP95At !== -1) {
+      const raw = flags[maxP95At + 1];
+      const parsed = raw !== undefined && raw.trim() !== "" ? Number(raw) : Number.NaN;
+      if (raw === undefined || !Number.isFinite(parsed) || parsed <= 0) {
+        const got = raw === undefined ? "no value" : `"${raw}"`;
+        process.stderr.write(`Error: --max-p95 must be a positive finite number (got ${got}).\n`);
+        process.exit(1);
+      }
+      maxP95Ms = parsed;
+    }
+    const { output, summary } = await inspectTrace(file, { asJson, filterTerm, errorsOnly });
     process.stdout.write(output);
+    const gate = evaluateInspectGates(summary, { failOnError, maxP95Ms });
+    if (!gate.passed) {
+      for (const failure of gate.failures) {
+        process.stderr.write(`${failure}\n`);
+      }
+      process.exit(1);
+    }
     return;
   }
 
