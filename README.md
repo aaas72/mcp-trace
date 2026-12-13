@@ -124,6 +124,17 @@ mcp-trace export session.jsonl --format html --out report.html
 Renders summary metrics, per-tool latency/error tables, and a JSON-RPC call
 timeline. Writes to `stdout` when `--out` is omitted.
 
+### 6. Live-follow a trace file in real time
+
+```bash
+mcp-trace tail session.jsonl
+# filter live output by method or tool name:
+mcp-trace tail session.jsonl --filter tools/call
+```
+
+Streams newly appended JSON-RPC records as single-line summaries until stopped
+with `Ctrl+C` (`SIGINT` / `SIGTERM`).
+
 ## Development
 
 ```bash

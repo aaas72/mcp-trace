@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSum
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile } from "../src/replay.js";
+import { formatTailLine, IncrementalTraceReader, matchesTailFilter, tailTraceFile } from "../src/tail.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
   const payload = {
@@ -1028,6 +1029,131 @@ test("mcp-trace export CLI writes markdown to stdout and html to --out file", as
     const badFmt = await runCli(["export", tracePath, "--format", "pdf"]);
     assert.equal(badFmt.code, 1);
     assert.match(badFmt.stderr, /--format must be "markdown" or "html"/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("formatTailLine and matchesTailFilter format and filter single-line records", () => {
+  const req = {
+    ts: "2026-12-06T00:00:00.000Z",
+    direction: "client->server" as const,
+    kind: "request" as const,
+    id: 1,
+    method: "tools/call",
+    toolName: "search_docs",
+    payload: { jsonrpc: "2.0", id: 1 },
+  };
+  const err = {
+    ts: "2026-12-06T00:00:00.050Z",
+    direction: "server->client" as const,
+    kind: "error" as const,
+    id: 1,
+    method: "tools/call",
+    toolName: "search_docs",
+    durationMs: 50,
+    errorCode: -32000,
+    errorMessage: "timeout",
+    payload: { jsonrpc: "2.0", id: 1, error: { code: -32000, message: "timeout" } },
+  };
+
+  assert.equal(
+    formatTailLine(req),
+    "[2026-12-06T00:00:00.000Z] -> request #1 tools/call(search_docs)",
+  );
+  assert.equal(
+    formatTailLine(err),
+    "[2026-12-06T00:00:00.050Z] <- error #1 tools/call(search_docs) (50.0ms) [-32000] timeout",
+  );
+  assert.equal(matchesTailFilter(req, "SEARCH_DOCS"), true);
+  assert.equal(matchesTailFilter(req, "other"), false);
+  assert.equal(matchesTailFilter(req, undefined), true);
+});
+
+test("IncrementalTraceReader buffers partial lines and reads newly appended JSONL records", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-tail-"));
+  try {
+    const tracePath = join(dir, "live.jsonl");
+    const rec1 = JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      direction: "client->server",
+      kind: "request",
+      id: 1,
+      method: "tools/call",
+      toolName: "alpha",
+      payload: { jsonrpc: "2.0", id: 1 },
+    });
+    const rec2 = JSON.stringify({
+      ts: "2026-12-06T00:00:00.020Z",
+      direction: "server->client",
+      kind: "response",
+      id: 1,
+      method: "tools/call",
+      toolName: "alpha",
+      durationMs: 20,
+      payload: { jsonrpc: "2.0", id: 1, result: "ok" },
+    });
+
+    // Write first record + partial second record
+    const splitAt = Math.floor(rec2.length / 2);
+    await writeFile(tracePath, `${rec1}\n${rec2.slice(0, splitAt)}`, "utf8");
+
+    const reader = new IncrementalTraceReader();
+    const batch1 = await reader.readAppended(tracePath);
+    assert.equal(batch1.length, 1);
+    assert.equal(batch1[0]?.toolName, "alpha");
+
+    // Append rest of second record
+    await appendFile(tracePath, `${rec2.slice(splitAt)}\n`, "utf8");
+    const batch2 = await reader.readAppended(tracePath);
+    assert.equal(batch2.length, 1);
+    assert.equal(batch2[0]?.kind, "response");
+    assert.equal(batch2[0]?.durationMs, 20);
+
+    // No new bytes -> empty batch
+    const batch3 = await reader.readAppended(tracePath);
+    assert.equal(batch3.length, 0);
+
+    // tailTraceFile streams newly appended matching records and stops cleanly on abort
+    const lines: string[] = [];
+    const controller = new AbortController();
+    const tailPromise = tailTraceFile(tracePath, {
+      filterTerm: "beta",
+      write: (line) => {
+        lines.push(line);
+        controller.abort();
+      },
+      signal: controller.signal,
+      pollIntervalMs: 30,
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    await appendFile(
+      tracePath,
+      JSON.stringify({
+        ts: "2026-12-06T00:00:01.000Z",
+        direction: "client->server",
+        kind: "request",
+        id: 2,
+        method: "tools/call",
+        toolName: "ignored_tool",
+        payload: { jsonrpc: "2.0", id: 2 },
+      }) + "\n" + JSON.stringify({
+        ts: "2026-12-06T00:00:01.010Z",
+        direction: "server->client",
+        kind: "response",
+        id: 2,
+        method: "tools/call",
+        toolName: "beta",
+        durationMs: 10,
+        payload: { jsonrpc: "2.0", id: 2, result: "ok" },
+      }) + "\n",
+      "utf8",
+    );
+
+    await tailPromise;
+    assert.equal(lines.length, 1);
+    assert.match(lines[0]!, /tools\/call\(beta\) \(10\.0ms\)/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -4,6 +4,7 @@ import { exportTraceFile, type ExportFormat } from "./export.js";
 import { evaluateInspectGates, inspectTrace } from "./inspect.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
+import { tailTraceFile } from "./tail.js";
 
 const REPLAY_TIMEOUT_DEFAULT_MS = 5000;
 
@@ -18,6 +19,7 @@ Usage:
   mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
   mcp-trace diff <base.jsonl> <head.jsonl> [--json]
   mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]
+  mcp-trace tail <trace.jsonl> [--filter <term>]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -36,11 +38,12 @@ Examples:
   mcp-trace replay session.jsonl --timeout 10000 -- node ./server.js
   mcp-trace diff base.jsonl head.jsonl
   mcp-trace export session.jsonl --format html --out report.html
+  mcp-trace tail session.jsonl --filter tools/call
 `;
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const filterAt = argv[0] === "inspect" ? argv.indexOf("--filter", 2) : -1;
+  const filterAt = argv[0] === "inspect" || argv[0] === "tail" ? argv.indexOf("--filter", 2) : -1;
   const wantsHelp = argv.some((arg, index) =>
     (filterAt === -1 || index !== filterAt + 1) && (arg === "--help" || arg === "-h"),
   );
@@ -174,6 +177,30 @@ async function main(): Promise<void> {
     const output = await exportTraceFile(file, rawFormat as ExportFormat, outFile);
     if (!outFile) {
       process.stdout.write(output);
+    }
+    return;
+  }
+
+  if (argv[0] === "tail") {
+    const file = argv[1];
+    if (!file || file.startsWith("--")) {
+      process.stderr.write("Usage: mcp-trace tail <trace.jsonl> [--filter <term>]\n");
+      process.exit(1);
+    }
+    const filterTerm = filterAt === -1 ? undefined : argv[filterAt + 1];
+    if (filterAt !== -1 && (!filterTerm?.trim() || filterTerm.startsWith("--"))) {
+      process.stderr.write("Usage: mcp-trace tail <trace.jsonl> [--filter <term>]\n");
+      process.exit(1);
+    }
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try {
+      await tailTraceFile(file, { filterTerm, signal: controller.signal });
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
     }
     return;
   }
