@@ -7,7 +7,7 @@ import test from "node:test";
 import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
-import { replayTraceFile } from "../src/replay.js";
+import { compareReplayResponses, replayTraceFile } from "../src/replay.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
   const payload = {
@@ -787,6 +787,103 @@ test("inspect --fail-on-error and --max-p95 enforce CI gates and validate inputs
       assert.equal(res.code, 1);
       assert.match(res.stderr, /--max-p95 must be a positive finite number/);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("compareReplayResponses detects value drift, missing, and unexpected responses", () => {
+  // Key order differences are ignored (canonical comparison)
+  assert.deepEqual(
+    compareReplayResponses(
+      [{ jsonrpc: "2.0", id: 1, result: { b: 2, a: 1 } }],
+      [{ id: 1, jsonrpc: "2.0", result: { a: 1, b: 2 } }],
+    ),
+    [],
+  );
+
+  const mismatches = compareReplayResponses(
+    [
+      { jsonrpc: "2.0", id: 1, result: { status: "ok" } },
+      { jsonrpc: "2.0", id: 2, result: { count: 3 } },
+    ],
+    [
+      { jsonrpc: "2.0", id: 1, result: { status: "changed" } },
+      { jsonrpc: "2.0", id: 3, result: { extra: true } },
+    ],
+  );
+  assert.equal(mismatches.length, 3);
+  assert.equal(mismatches[0]?.reason, "value-mismatch");
+  assert.equal(mismatches[0]?.id, 1);
+  assert.equal(mismatches[1]?.reason, "missing-response");
+  assert.equal(mismatches[1]?.id, 2);
+  assert.equal(mismatches[2]?.reason, "unexpected-response");
+  assert.equal(mismatches[2]?.id, 3);
+});
+
+test("replay --strict passes on matching responses and fails with exit 1 on drift", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-strict-"));
+  try {
+    const tracePath = join(dir, "trace.jsonl");
+    const matchingServer = join(dir, "match-server.mjs");
+    const driftingServer = join(dir, "drift-server.mjs");
+
+    await writeFile(
+      tracePath,
+      [
+        JSON.stringify({
+          ts: "2026-12-06T00:00:00.000Z",
+          direction: "client->server",
+          kind: "request",
+          id: 1,
+          method: "tools/call",
+          toolName: "get_version",
+          payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_version" } },
+        }),
+        JSON.stringify({
+          ts: "2026-12-06T00:00:00.010Z",
+          direction: "server->client",
+          kind: "response",
+          id: 1,
+          method: "tools/call",
+          toolName: "get_version",
+          durationMs: 10,
+          payload: { jsonrpc: "2.0", id: 1, result: { version: "1.0.0", ok: true } },
+        }),
+      ].join("\n"),
+    );
+
+    const makeServer = (version: string) => `
+process.stdin.setEncoding("utf8");
+let buf = "";
+process.stdin.on("data", (c) => {
+  buf += c;
+  for (const line of buf.split("\\n")) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, version: "${version}" } }) + "\\n");
+  }
+  buf = "";
+});
+`;
+    await writeFile(matchingServer, makeServer("1.0.0"), "utf8");
+    await writeFile(driftingServer, makeServer("2.0.0"), "utf8");
+
+    // Strict passes when response matches canonically (even with different key order)
+    const strictPass = await runCli(["replay", tracePath, "--strict", "--", process.execPath, matchingServer]);
+    assert.equal(strictPass.code, 0, strictPass.stderr);
+    assert.match(strictPass.stdout, /0 mismatches/);
+
+    // Default (non-strict) passes even when response drifts
+    const nonStrict = await runCli(["replay", tracePath, "--", process.execPath, driftingServer]);
+    assert.equal(nonStrict.code, 0, nonStrict.stderr);
+    assert.doesNotMatch(nonStrict.stdout, /mismatches/);
+
+    // Strict fails when response drifts
+    const strictFail = await runCli(["replay", tracePath, "--strict", "--", process.execPath, driftingServer]);
+    assert.equal(strictFail.code, 1);
+    assert.match(strictFail.stdout, /1 mismatches/);
+    assert.match(strictFail.stderr, /Strict replay mismatch for id=1 \(value-mismatch\)/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

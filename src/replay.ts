@@ -4,11 +4,92 @@ import { parseTraceLines } from "./inspect.js";
 import { LineFrameParser } from "./parser.js";
 import type { JsonRpcMessage } from "./types.js";
 
+export interface ReplayMismatch {
+  id: string | number | null;
+  reason: "missing-response" | "unexpected-response" | "value-mismatch";
+  expected?: JsonRpcMessage;
+  actual?: JsonRpcMessage;
+}
+
 export interface ReplayResult {
   sent: number;
   received: number;
   errors: number;
   responses: JsonRpcMessage[];
+  mismatches: ReplayMismatch[];
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalize(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function canonicalStringify(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function idKey(id: string | number | null | undefined): string {
+  return `${typeof id}:${String(id)}`;
+}
+
+export function compareReplayResponses(
+  recorded: JsonRpcMessage[],
+  actual: JsonRpcMessage[],
+): ReplayMismatch[] {
+  const mismatches: ReplayMismatch[] = [];
+  const actualById = new Map<string, JsonRpcMessage[]>();
+  for (const msg of actual) {
+    const key = idKey(msg.id);
+    const list = actualById.get(key) ?? [];
+    list.push(msg);
+    actualById.set(key, list);
+  }
+
+  for (const exp of recorded) {
+    const key = idKey(exp.id);
+    const queue = actualById.get(key);
+    const act = queue?.shift();
+    if (!act) {
+      mismatches.push({
+        id: exp.id ?? null,
+        reason: "missing-response",
+        expected: exp,
+      });
+      continue;
+    }
+    if (canonicalStringify(exp) !== canonicalStringify(act)) {
+      mismatches.push({
+        id: exp.id ?? null,
+        reason: "value-mismatch",
+        expected: exp,
+        actual: act,
+      });
+    }
+  }
+
+  for (const remaining of actualById.values()) {
+    for (const act of remaining) {
+      mismatches.push({
+        id: act.id ?? null,
+        reason: "unexpected-response",
+        actual: act,
+      });
+    }
+  }
+
+  return mismatches;
 }
 
 /**
@@ -20,11 +101,15 @@ export async function replayTraceFile(
   command: string,
   args: string[],
   timeoutMs = 5000,
+  strict = false,
 ): Promise<ReplayResult> {
   const content = await readFile(filePath, "utf8");
   const records = parseTraceLines(content);
   const clientMessages = records
     .filter((r) => r.direction === "client->server")
+    .map((r) => r.payload);
+  const recordedResponses = records
+    .filter((r) => r.direction === "server->client" && (r.kind === "response" || r.kind === "error"))
     .map((r) => r.payload);
 
   const expectedResponses = clientMessages.filter(
@@ -47,11 +132,13 @@ export async function replayTraceFile(
       clearTimeout(timer);
       child.kill();
       const errors = responses.filter((r) => Boolean(r.error)).length;
+      const mismatches = strict ? compareReplayResponses(recordedResponses, responses) : [];
       resolve({
         sent: clientMessages.length,
         received: responses.length,
         errors,
         responses,
+        mismatches,
       });
     };
 

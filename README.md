@@ -94,6 +94,8 @@ MCP Trace Summary
 mcp-trace replay session.jsonl -- python -m my_mcp_server
 # wait longer than the default 5000 ms for the server to answer:
 mcp-trace replay session.jsonl --timeout 10000 -- python -m my_mcp_server
+# strict mode: fail with exit code 1 if live responses drift from recorded responses:
+mcp-trace replay session.jsonl --strict -- python -m my_mcp_server
 ```
 
 Exits with status `0` if all replayed calls succeed, or `1` if any JSON-RPC error is returned.

@@ -13,7 +13,7 @@ const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & rep
 Usage:
   mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
   mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--fail-on-error] [--max-p95 <ms>]
-  mcp-trace replay <trace.jsonl> [--timeout <ms>] -- <server-cmd> [args...]
+  mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -23,6 +23,7 @@ Usage:
   --errors-only filters inspect output to error responses and their matching requests.
   --fail-on-error exits with status 1 if any JSON-RPC error is present in inspected records.
   --max-p95 <ms> exits with status 1 if overall p95 latency exceeds <ms>.
+  --strict compares each live replay response against the recorded response and exits 1 on drift.
 
 Examples:
   mcp-trace --out session.jsonl -- python -m my_mcp_server
@@ -89,6 +90,7 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     const flags = argv.slice(2, sep);
+    const strict = flags.includes("--strict");
     let timeoutMs = REPLAY_TIMEOUT_DEFAULT_MS;
     const timeoutAt = flags.indexOf("--timeout");
     if (timeoutAt !== -1) {
@@ -110,11 +112,22 @@ async function main(): Promise<void> {
       timeoutMs = Number(raw);
     }
     const [cmd, ...cmdArgs] = argv.slice(sep + 1);
-    const result = await replayTraceFile(file, cmd, cmdArgs, timeoutMs);
+    const result = await replayTraceFile(file, cmd, cmdArgs, timeoutMs, strict);
     process.stdout.write(
-      `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors)\n`,
+      `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors${strict ? `, ${result.mismatches.length} mismatches` : ""})\n`,
     );
-    process.exit(result.errors > 0 ? 1 : 0);
+    if (strict && result.mismatches.length > 0) {
+      for (const m of result.mismatches) {
+        process.stderr.write(`Strict replay mismatch for id=${String(m.id)} (${m.reason}):\n`);
+        if (m.expected !== undefined) {
+          process.stderr.write(`  expected: ${JSON.stringify(m.expected)}\n`);
+        }
+        if (m.actual !== undefined) {
+          process.stderr.write(`  actual:   ${JSON.stringify(m.actual)}\n`);
+        }
+      }
+    }
+    process.exit(result.errors > 0 || result.mismatches.length > 0 ? 1 : 0);
   }
 
   const sep = argv.indexOf("--");
