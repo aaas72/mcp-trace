@@ -1,6 +1,6 @@
 {
   "name": "@monchorox/mcp-trace",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency CLI proxy, latency profiler, and JSON-RPC replay debugger for MCP (Model Context Protocol) stdio servers.",
   "license": "MIT",
   "type": "module",
