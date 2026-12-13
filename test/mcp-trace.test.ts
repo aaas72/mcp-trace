@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { diffTraces, formatDiff } from "../src/diff.js";
+import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/export.js";
 import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
@@ -949,6 +950,84 @@ test("mcp-trace diff CLI outputs human-readable and JSON diffs", async () => {
     const badRes = await runCli(["diff", basePath]);
     assert.equal(badRes.code, 1);
     assert.match(badRes.stderr, /Usage: mcp-trace diff/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("renderMarkdownReport and renderHtmlReport format summary, tools, and escape untrusted HTML", () => {
+  const records = parseTraceLines([
+    JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      direction: "client->server",
+      kind: "request",
+      id: 1,
+      method: "tools/call",
+      toolName: "<script>alert(1)</script>",
+      payload: { jsonrpc: "2.0", id: 1 },
+    }),
+    JSON.stringify({
+      ts: "2026-12-06T00:00:00.042Z",
+      direction: "server->client",
+      kind: "error",
+      id: 1,
+      method: "tools/call",
+      toolName: "<script>alert(1)</script>",
+      durationMs: 42,
+      errorCode: -32000,
+      errorMessage: 'bad "input" & <tag>',
+      payload: { jsonrpc: "2.0", id: 1, error: { code: -32000, message: 'bad "input" & <tag>' } },
+    }),
+  ].join("\n"));
+
+  const md = renderMarkdownReport(records);
+  assert.match(md, /^# MCP Trace Report/m);
+  assert.match(md, /\| Total Records \| 2 \|/);
+  assert.match(md, /## Tools/);
+  assert.match(md, /## Timeline/);
+
+  const html = renderHtmlReport(records);
+  assert.match(html, /<!DOCTYPE html>/);
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /bad &quot;input&quot; &amp; &lt;tag&gt;/);
+  assert.equal(escapeHtml(`a&b<c>d"e'f`), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+});
+
+test("mcp-trace export CLI writes markdown to stdout and html to --out file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-export-"));
+  try {
+    const tracePath = join(dir, "trace.jsonl");
+    const outHtml = join(dir, "report.html");
+    await writeFile(
+      tracePath,
+      JSON.stringify({
+        ts: "2026-12-06T00:00:00.000Z",
+        direction: "server->client",
+        kind: "response",
+        id: 1,
+        method: "tools/call",
+        toolName: "ping",
+        durationMs: 12,
+        payload: { jsonrpc: "2.0", id: 1, result: "pong" },
+      }) + "\n",
+    );
+
+    const mdRes = await runCli(["export", tracePath, "--format", "markdown"]);
+    assert.equal(mdRes.code, 0, mdRes.stderr);
+    assert.match(mdRes.stdout, /# MCP Trace Report/);
+    assert.match(mdRes.stdout, /\| ping \| 1 \| 0 \|/);
+
+    const htmlRes = await runCli(["export", tracePath, "--format", "html", "--out", outHtml]);
+    assert.equal(htmlRes.code, 0, htmlRes.stderr);
+    assert.equal(htmlRes.stdout, "");
+    const written = await readFile(outHtml, "utf8");
+    assert.match(written, /<!DOCTYPE html>/);
+    assert.match(written, /<td>ping<\/td>/);
+
+    const badFmt = await runCli(["export", tracePath, "--format", "pdf"]);
+    assert.equal(badFmt.code, 1);
+    assert.match(badFmt.stderr, /--format must be "markdown" or "html"/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

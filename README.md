@@ -114,6 +114,16 @@ Compares per-method and per-tool call counts, error counts, average latency, and
 p95 latency between `base.jsonl` and `head.jsonl`, and highlights newly added or
 removed tools.
 
+### 5. Export shareable HTML or Markdown reports
+
+```bash
+mcp-trace export session.jsonl --format markdown
+mcp-trace export session.jsonl --format html --out report.html
+```
+
+Renders summary metrics, per-tool latency/error tables, and a JSON-RPC call
+timeline. Writes to `stdout` when `--out` is omitted.
+
 ## Development
 
 ```bash

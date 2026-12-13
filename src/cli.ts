@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { diffTraceFiles } from "./diff.js";
+import { exportTraceFile, type ExportFormat } from "./export.js";
 import { evaluateInspectGates, inspectTrace } from "./inspect.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
@@ -16,6 +17,7 @@ Usage:
   mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--fail-on-error] [--max-p95 <ms>]
   mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
   mcp-trace diff <base.jsonl> <head.jsonl> [--json]
+  mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -33,6 +35,7 @@ Examples:
   mcp-trace replay session.jsonl -- node ./server.js
   mcp-trace replay session.jsonl --timeout 10000 -- node ./server.js
   mcp-trace diff base.jsonl head.jsonl
+  mcp-trace export session.jsonl --format html --out report.html
 `;
 
 async function main(): Promise<void> {
@@ -143,6 +146,35 @@ async function main(): Promise<void> {
     const asJson = argv.slice(3).includes("--json");
     const output = await diffTraceFiles(baseFile, headFile, asJson);
     process.stdout.write(output);
+    return;
+  }
+
+  if (argv[0] === "export") {
+    const file = argv[1];
+    if (!file || file.startsWith("--")) {
+      process.stderr.write("Usage: mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]\n");
+      process.exit(1);
+    }
+    const flags = argv.slice(2);
+    const formatAt = flags.indexOf("--format");
+    const rawFormat = formatAt !== -1 ? flags[formatAt + 1] : undefined;
+    if (rawFormat !== "markdown" && rawFormat !== "html") {
+      process.stderr.write("Error: --format must be \"markdown\" or \"html\".\n");
+      process.exit(1);
+    }
+    const outAt = flags.indexOf("--out");
+    let outFile: string | undefined;
+    if (outAt !== -1) {
+      outFile = flags[outAt + 1];
+      if (!outFile || outFile.startsWith("--")) {
+        process.stderr.write("Error: --out requires a file path.\n");
+        process.exit(1);
+      }
+    }
+    const output = await exportTraceFile(file, rawFormat as ExportFormat, outFile);
+    if (!outFile) {
+      process.stdout.write(output);
+    }
     return;
   }
 
