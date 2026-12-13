@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { diffTraces, formatDiff } from "../src/diff.js";
 import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
@@ -884,6 +885,70 @@ process.stdin.on("data", (c) => {
     assert.equal(strictFail.code, 1);
     assert.match(strictFail.stdout, /1 mismatches/);
     assert.match(strictFail.stderr, /Strict replay mismatch for id=1 \(value-mismatch\)/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("diffTraces computes per-method and per-tool latency/error deltas and added/removed tools", () => {
+  const base = parseTraceLines([
+    JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "search", durationMs: 20, payload: {} }),
+    JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "legacy_tool", durationMs: 10, payload: {} }),
+  ].join("\n"));
+  const head = parseTraceLines([
+    JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "search", durationMs: 50, payload: {} }),
+    JSON.stringify({ direction: "server->client", kind: "error", method: "tools/call", toolName: "search", durationMs: 80, payload: {} }),
+    JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "new_tool", durationMs: 15, payload: {} }),
+  ].join("\n"));
+
+  const diff = diffTraces(base, head);
+  assert.equal(diff.overall.errors.delta, 1);
+  assert.deepEqual(diff.addedTools, ["new_tool"]);
+  assert.deepEqual(diff.removedTools, ["legacy_tool"]);
+
+  const search = diff.tools.find((t) => t.name === "search");
+  assert.ok(search);
+  assert.equal(search.status, "changed");
+  assert.equal(search.calls.base, 1);
+  assert.equal(search.calls.head, 2);
+  assert.equal(search.calls.delta, 1);
+  assert.equal(search.errors.delta, 1);
+  assert.equal(search.avgMs.delta, 45);
+  assert.equal(search.p95Ms.delta, 60);
+
+  const text = formatDiff(diff);
+  assert.match(text, /MCP Trace Diff/);
+  assert.match(text, /Added Tools:\s+new_tool/);
+  assert.match(text, /Removed Tools:\s+legacy_tool/);
+});
+
+test("mcp-trace diff CLI outputs human-readable and JSON diffs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-diff-"));
+  try {
+    const basePath = join(dir, "base.jsonl");
+    const headPath = join(dir, "head.jsonl");
+    await writeFile(
+      basePath,
+      JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "ping", durationMs: 10, payload: {} }) + "\n",
+    );
+    await writeFile(
+      headPath,
+      JSON.stringify({ direction: "server->client", kind: "response", method: "tools/call", toolName: "ping", durationMs: 35, payload: {} }) + "\n",
+    );
+
+    const textRes = await runCli(["diff", basePath, headPath]);
+    assert.equal(textRes.code, 0, textRes.stderr);
+    assert.match(textRes.stdout, /MCP Trace Diff/);
+    assert.match(textRes.stdout, /ping \[changed\]/);
+
+    const jsonRes = await runCli(["diff", basePath, headPath, "--json"]);
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    const parsed = JSON.parse(jsonRes.stdout);
+    assert.equal(parsed.overall.avgLatencyMs.delta, 25);
+
+    const badRes = await runCli(["diff", basePath]);
+    assert.equal(badRes.code, 1);
+    assert.match(badRes.stderr, /Usage: mcp-trace diff/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

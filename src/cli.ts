@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { diffTraceFiles } from "./diff.js";
 import { evaluateInspectGates, inspectTrace } from "./inspect.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
@@ -14,6 +15,7 @@ Usage:
   mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
   mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--fail-on-error] [--max-p95 <ms>]
   mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
+  mcp-trace diff <base.jsonl> <head.jsonl> [--json]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -30,6 +32,7 @@ Examples:
   mcp-trace inspect session.jsonl
   mcp-trace replay session.jsonl -- node ./server.js
   mcp-trace replay session.jsonl --timeout 10000 -- node ./server.js
+  mcp-trace diff base.jsonl head.jsonl
 `;
 
 async function main(): Promise<void> {
@@ -128,6 +131,19 @@ async function main(): Promise<void> {
       }
     }
     process.exit(result.errors > 0 || result.mismatches.length > 0 ? 1 : 0);
+  }
+
+  if (argv[0] === "diff") {
+    const baseFile = argv[1];
+    const headFile = argv[2];
+    if (!baseFile || !headFile || baseFile.startsWith("--") || headFile.startsWith("--")) {
+      process.stderr.write("Usage: mcp-trace diff <base.jsonl> <head.jsonl> [--json]\n");
+      process.exit(1);
+    }
+    const asJson = argv.slice(3).includes("--json");
+    const output = await diffTraceFiles(baseFile, headFile, asJson);
+    process.stdout.write(output);
+    return;
   }
 
   const sep = argv.indexOf("--");

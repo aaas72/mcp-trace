@@ -102,6 +102,18 @@ Exits with status `0` if all replayed calls succeed, or `1` if any JSON-RPC erro
 `--timeout <ms>` sets how long replay waits for the server before collecting the
 responses it has; it must be a positive integer.
 
+### 4. Diff two traces for latency and error regressions
+
+```bash
+mcp-trace diff base.jsonl head.jsonl
+# or machine-readable JSON:
+mcp-trace diff base.jsonl head.jsonl --json
+```
+
+Compares per-method and per-tool call counts, error counts, average latency, and
+p95 latency between `base.jsonl` and `head.jsonl`, and highlights newly added or
+removed tools.
+
 ## Development
 
 ```bash
